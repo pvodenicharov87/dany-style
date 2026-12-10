@@ -6,7 +6,7 @@ async function ensureGoogleSchema(db) {
   await db.prepare('CREATE INDEX IF NOT EXISTS dany_google_busy_date ON dany_google_busy(date)').run();
   await db.prepare('CREATE TABLE IF NOT EXISTS dany_google_state (id INTEGER PRIMARY KEY CHECK(id=1),generation INTEGER NOT NULL DEFAULT 0,calendar_id TEXT,calendar_name TEXT,last_sync INTEGER,range_from TEXT,range_to TEXT)').run();
   await db.prepare('INSERT OR IGNORE INTO dany_google_state(id,generation) VALUES(1,0)').run();
-  for(const [table,fields] of [['dany_google_busy',[['calendar_id','TEXT'],['metadata','TEXT']]],['dany_google_state',[['refresh_token','TEXT'],['account_email','TEXT'],['connection_version','INTEGER NOT NULL DEFAULT 0']]]]) {
+  for(const [table,fields] of [['dany_google_busy',[['calendar_id','TEXT'],['metadata','TEXT']]],['dany_google_state',[['refresh_token','TEXT'],['account_email','TEXT'],['connection_version','INTEGER NOT NULL DEFAULT 0'],['auto_last_attempt','INTEGER'],['auto_last_success','INTEGER'],['auto_error','TEXT']]]]) {
     const columns=await db.prepare('PRAGMA table_info('+table+')').all();
     for(const [name,type] of fields)if(!columns.results.some(c=>c.name===name)){
       try{await db.prepare('ALTER TABLE '+table+' ADD COLUMN '+name+' '+type).run()}
@@ -77,18 +77,19 @@ async function googleBusyRows(db,from,to,admin=false) {
   return rows.results.map(row=>{let meta={};try{meta=JSON.parse(row.metadata||'{}')}catch{};return {date:row.date,time:row.time,duration_minutes:row.duration_minutes,kind:'google',...(admin?{id:'google:'+row.event_id+':'+row.date,event_id:row.event_id,calendar_id:row.calendar_id||selected?.calendar_id||'',name:row.title,service:meta.description||'Google Calendar',source:'google',description:meta.description||'',location:meta.location||'',googleStart:meta.start||null,googleEnd:meta.end||null,created_at:meta.created,updated_at:meta.updated,organizer:meta.organizer||'',attendees:meta.attendees||[],htmlLink:meta.htmlLink||''}:{})}});
 }
 async function googleRoutes(request,env,path,method) {
-  const state=()=>env.DB.prepare('SELECT calendar_id,calendar_name,last_sync,range_from,range_to,generation FROM dany_google_state WHERE id=1').first();
-  if(method==='GET'&&path==='/api/admin/google/status'){const connection=await env.DB.prepare('SELECT refresh_token,account_email FROM dany_google_state WHERE id=1').first();return json({version:GOOGLE_CALENDAR_VERSION,clientId:env.GOOGLE_CALENDAR_CLIENT_ID||'',persistentConfigured:!!(env.GOOGLE_CALENDAR_CLIENT_ID&&env.GOOGLE_CALENDAR_CLIENT_SECRET&&env.SESSION_SECRET),connected:!!connection?.refresh_token,accountEmail:connection?.account_email||'',...(await state())});}
+  const state=()=>env.DB.prepare('SELECT calendar_id,calendar_name,last_sync,range_from,range_to,generation,auto_last_attempt,auto_last_success,auto_error FROM dany_google_state WHERE id=1').first();
+  if(method==='GET'&&path==='/api/admin/google/status'){const connection=await env.DB.prepare('SELECT refresh_token,account_email FROM dany_google_state WHERE id=1').first();return json({version:GOOGLE_CALENDAR_VERSION,autoSyncVersion:1,autoIntervalMinutes:15,clientId:env.GOOGLE_CALENDAR_CLIENT_ID||'',persistentConfigured:!!(env.GOOGLE_CALENDAR_CLIENT_ID&&env.GOOGLE_CALENDAR_CLIENT_SECRET&&env.SESSION_SECRET),connected:!!connection?.refresh_token,accountEmail:connection?.account_email||'',...(await state())});}
   if(method!=='POST')return err('Непозната операция',404);
   let body;try{body=await request.json();}catch{return err('Невалидна заявка');}
   if(path==='/api/admin/google/connect')return googleConnect(request,env);
   if(path==='/api/admin/google/logout')return googleLogout(env);
   if(path==='/api/admin/google/disconnect') {
-    await env.DB.batch([env.DB.prepare('DELETE FROM dany_google_busy'),env.DB.prepare('UPDATE dany_google_state SET generation=generation+1,calendar_id=NULL,calendar_name=NULL,last_sync=NULL,range_from=NULL,range_to=NULL WHERE id=1')]);
+    await env.DB.batch([env.DB.prepare('DELETE FROM dany_google_busy'),env.DB.prepare('UPDATE dany_google_state SET generation=generation+1,calendar_id=NULL,calendar_name=NULL,last_sync=NULL,range_from=NULL,range_to=NULL,auto_last_attempt=NULL,auto_last_success=NULL,auto_error=NULL WHERE id=1')]);
     return json({ok:true});
   }
   try {
     const prior=await state();
+    if(body.expectedGeneration!==undefined&&body.expectedGeneration!==prior.generation)return err('Календарът е променен. Обновяването ще се повтори при следващия опит.',409);
     const accessToken=await googleAccessToken(env,body.accessToken);
     const calendars=await googleCalendars(accessToken);
     if(path==='/api/admin/google/calendars')return json({items:calendars});
@@ -115,7 +116,7 @@ async function googleRoutes(request,env,path,method) {
     const result=await env.DB.batch([
       env.DB.prepare('DELETE FROM dany_google_busy WHERE (SELECT generation FROM dany_google_state WHERE id=1)=?').bind(generation),
       env.DB.prepare("INSERT INTO dany_google_busy(event_id,date,time,duration_minutes,title,calendar_id,metadata) SELECT json_extract(value,'$.event_id'),json_extract(value,'$.date'),json_extract(value,'$.time'),json_extract(value,'$.duration_minutes'),json_extract(value,'$.title'),json_extract(value,'$.calendar_id'),json_extract(value,'$.metadata') FROM json_each(?) WHERE (SELECT generation FROM dany_google_state WHERE id=1)=? AND NOT EXISTS(SELECT 1 FROM dany_google_excluded e WHERE e.calendar_id=json_extract(value,'$.calendar_id') AND e.event_id=json_extract(value,'$.event_id'))").bind(JSON.stringify(rows),generation),
-      env.DB.prepare('UPDATE dany_google_state SET generation=generation+1,calendar_id=?,calendar_name=?,last_sync=?,range_from=?,range_to=? WHERE id=1 AND generation=?').bind(calendar.id,calendar.name,Date.now(),from,to,generation)
+      env.DB.prepare('UPDATE dany_google_state SET generation=generation+1,auto_last_attempt=CASE WHEN calendar_id IS ? THEN auto_last_attempt ELSE NULL END,auto_last_success=CASE WHEN calendar_id IS ? THEN auto_last_success ELSE NULL END,auto_error=CASE WHEN calendar_id IS ? THEN auto_error ELSE NULL END,calendar_id=?,calendar_name=?,last_sync=?,range_from=?,range_to=? WHERE id=1 AND generation=?').bind(calendar.id,calendar.id,calendar.id,calendar.id,calendar.name,Date.now(),from,to,generation)
     ]);
     if(result[2].meta.changes!==1)return err('Друга синхронизация приключи преди тази. Натиснете отново „Синхронизирай“.',409);
     const existing=await env.DB.prepare("SELECT date,time,kind,duration_minutes FROM slots WHERE kind='booked' AND date BETWEEN ? AND ?").bind(from,to).all();

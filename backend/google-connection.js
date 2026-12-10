@@ -58,14 +58,14 @@ async function googleCallback(request,env){
   if(!data.refresh_token)throw googleFailure('Google не върна разрешение за запомнена връзка. Опитайте свързването отново.');
   const r=await fetch('https://openidconnect.googleapis.com/v1/userinfo',{headers:{Authorization:'Bearer '+data.access_token},signal:AbortSignal.timeout(15000)});
   const profile=r.ok?await r.json():{};if(!profile.email||!profile.email_verified)throw googleFailure('Не можем да потвърдим Google акаунта. Свържете отново.');
-  const updated=await env.DB.prepare('UPDATE dany_google_state SET refresh_token=?,account_email=?,connection_version=connection_version+1,generation=generation+1 WHERE id=1 AND connection_version=?').bind(await googleCrypt(env,data.refresh_token),safe(profile.email,250),pending.connection_version).run();
+  const updated=await env.DB.prepare('UPDATE dany_google_state SET refresh_token=?,account_email=?,auto_last_attempt=NULL,auto_last_success=NULL,auto_error=NULL,connection_version=connection_version+1,generation=generation+1 WHERE id=1 AND connection_version=?').bind(await googleCrypt(env,data.refresh_token),safe(profile.email,250),pending.connection_version).run();
   if(!updated.meta.changes)throw googleFailure('Връзката е променена в друг прозорец. Свържете отново.');
   return googleCallbackPage(origin,true,'Google акаунтът е свързан и запомнен. Върнете се в админ панела и изберете календар.');
  }catch(e){return googleCallbackPage(origin,false,e.googleStatus?e.message:'Свързването не завърши. Опитайте отново от админ панела.');}
 }
 async function googleLogout(env){
  const connection=await env.DB.prepare('SELECT refresh_token FROM dany_google_state WHERE id=1').first();
- await env.DB.batch([env.DB.prepare('DELETE FROM dany_google_oauth'),env.DB.prepare('UPDATE dany_google_state SET refresh_token=NULL,account_email=NULL,connection_version=connection_version+1,generation=generation+1 WHERE id=1')]);
+ await env.DB.batch([env.DB.prepare('DELETE FROM dany_google_oauth'),env.DB.prepare('UPDATE dany_google_state SET refresh_token=NULL,account_email=NULL,auto_last_attempt=NULL,auto_last_success=NULL,auto_error=NULL,connection_version=connection_version+1,generation=generation+1 WHERE id=1')]);
  let revoked=false;
  if(connection?.refresh_token){try{const token=await googleCrypt(env,connection.refresh_token,true);const r=await fetch('https://oauth2.googleapis.com/revoke',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({token}),signal:AbortSignal.timeout(10000)});revoked=r.ok;}catch{}}
  return json({ok:true,revoked,importsPreserved:true});
