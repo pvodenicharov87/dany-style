@@ -388,13 +388,22 @@ async function analyticsReport(url,env){
 }
 
 // Bundled into worker.js for direct Cloudflare dashboard deployment.
-// Tokens are used only for the current request; never stored in D1 or logged.
-const GOOGLE_CALENDAR_VERSION = 1;
+// Access tokens are request-local. Encrypted offline grants are handled by google-connection.js.
+const GOOGLE_CALENDAR_VERSION = 2;
 async function ensureGoogleSchema(db) {
   await db.prepare('CREATE TABLE IF NOT EXISTS dany_google_busy (event_id TEXT NOT NULL,date TEXT NOT NULL,time TEXT NOT NULL,duration_minutes INTEGER NOT NULL,title TEXT NOT NULL,PRIMARY KEY(event_id,date))').run();
   await db.prepare('CREATE INDEX IF NOT EXISTS dany_google_busy_date ON dany_google_busy(date)').run();
   await db.prepare('CREATE TABLE IF NOT EXISTS dany_google_state (id INTEGER PRIMARY KEY CHECK(id=1),generation INTEGER NOT NULL DEFAULT 0,calendar_id TEXT,calendar_name TEXT,last_sync INTEGER,range_from TEXT,range_to TEXT)').run();
   await db.prepare('INSERT OR IGNORE INTO dany_google_state(id,generation) VALUES(1,0)').run();
+  for(const [table,fields] of [['dany_google_busy',[['calendar_id','TEXT'],['metadata','TEXT']]],['dany_google_state',[['refresh_token','TEXT'],['account_email','TEXT'],['connection_version','INTEGER NOT NULL DEFAULT 0']]]]) {
+    const columns=await db.prepare('PRAGMA table_info('+table+')').all();
+    for(const [name,type] of fields)if(!columns.results.some(c=>c.name===name)){
+      try{await db.prepare('ALTER TABLE '+table+' ADD COLUMN '+name+' '+type).run()}
+      catch(e){const current=await db.prepare('PRAGMA table_info('+table+')').all();if(!current.results.some(c=>c.name===name))throw e}
+    }
+  }
+  await db.prepare('CREATE TABLE IF NOT EXISTS dany_google_excluded(calendar_id TEXT NOT NULL,event_id TEXT NOT NULL,cancelled_at INTEGER NOT NULL,PRIMARY KEY(calendar_id,event_id))').run();
+  await db.prepare('CREATE TABLE IF NOT EXISTS dany_google_oauth(state TEXT PRIMARY KEY,verifier TEXT NOT NULL,origin TEXT NOT NULL,expires INTEGER NOT NULL,connection_version INTEGER NOT NULL)').run();
 }
 function googleFailure(message,status=400) {return Object.assign(new Error(message),{googleStatus:status});}
 async function googleGet(path,accessToken) {
@@ -430,9 +439,10 @@ function googleSegments(events,from,to) {
     if(event.status==='cancelled'||event.transparency==='transparent'||event.attendees?.some(a=>a.self&&a.responseStatus==='declined'))continue;
     if(!event.id||ids.has(event.id))continue;ids.add(event.id);
     const title=safe(event.summary||'Заето — Google Calendar',250);
+    const metadata=JSON.stringify({description:safe(event.description,10000),location:safe(event.location,1000),start:event.start,end:event.end,created:event.created||null,updated:event.updated||null,organizer:safe(event.organizer?.email,250),attendees:(event.attendees||[]).slice(0,100).map(a=>({name:safe(a.displayName,250),email:safe(a.email,250),responseStatus:a.responseStatus||''})),htmlLink:/^https:\/\/(?:calendar\.google\.com|www\.google\.com)\//.test(event.htmlLink||'')?event.htmlLink:''});
     if(event.start?.date&&event.end?.date) {
       if(!validDate(event.start.date)||!validDate(event.end.date)||event.end.date<=event.start.date)throw googleFailure('Google върна невалидно целодневно събитие.',502);
-      for(let day=event.start.date<from?from:event.start.date;day<event.end.date&&day<=to;day=googleNextDay(day))out.push({event_id:event.id,date:day,time:'00:00',duration_minutes:1440,title});
+      for(let day=event.start.date<from?from:event.start.date;day<event.end.date&&day<=to;day=googleNextDay(day))out.push({event_id:event.id,date:day,time:'00:00',duration_minutes:1440,title,metadata});
     }else {
       const a=event.start?.dateTime,b=event.end?.dateTime;
       // RFC3339 timestamps must include an offset. Never interpret in server-local time.
@@ -443,7 +453,7 @@ function googleSegments(events,from,to) {
         let finish=day===last?googleMinute(end)+(end.getUTCSeconds()||end.getUTCMilliseconds()?1:0):1440;
         // During the autumn repeated hour, reserve the entire ambiguous hour.
         if(first===last&&day===first&&(end-start)/60000>finish-begin+1){const low=Math.min(begin,finish),high=Math.max(begin,finish);begin=Math.floor(low/60)*60;finish=Math.min(1440,Math.ceil((high+1)/60)*60);}
-        if(finish>begin)out.push({event_id:event.id,date:day,time:String(Math.floor(begin/60)).padStart(2,'0')+':'+String(begin%60).padStart(2,'0'),duration_minutes:finish-begin,title});
+        if(finish>begin)out.push({event_id:event.id,date:day,time:String(Math.floor(begin/60)).padStart(2,'0')+':'+String(begin%60).padStart(2,'0'),duration_minutes:finish-begin,title,metadata});
       }
     }
     if(out.length>10000)throw googleFailure('Календарът е твърде голям за еднократен импорт. Изберете отделен работен календар.');
@@ -451,22 +461,25 @@ function googleSegments(events,from,to) {
   return out;
 }
 async function googleBusyRows(db,from,to,admin=false) {
-  const rows=await db.prepare('SELECT date,time,duration_minutes'+(admin?',event_id,title':'')+' FROM dany_google_busy WHERE date BETWEEN ? AND ? ORDER BY date,time').bind(from,to).all();
-  return rows.results.map(row=>({date:row.date,time:row.time,duration_minutes:row.duration_minutes,kind:'google',...(admin?{id:'google:'+row.event_id+':'+row.date,name:row.title,service:'Google Calendar',source:'google'}:{})}));
+  const rows=await db.prepare('SELECT date,time,duration_minutes'+(admin?',event_id,title,metadata,calendar_id':'')+' FROM dany_google_busy WHERE date BETWEEN ? AND ? ORDER BY date,time').bind(from,to).all();
+  const selected=admin?await db.prepare('SELECT calendar_id FROM dany_google_state WHERE id=1').first():null;
+  return rows.results.map(row=>{let meta={};try{meta=JSON.parse(row.metadata||'{}')}catch{};return {date:row.date,time:row.time,duration_minutes:row.duration_minutes,kind:'google',...(admin?{id:'google:'+row.event_id+':'+row.date,event_id:row.event_id,calendar_id:row.calendar_id||selected?.calendar_id||'',name:row.title,service:meta.description||'Google Calendar',source:'google',description:meta.description||'',location:meta.location||'',googleStart:meta.start||null,googleEnd:meta.end||null,created_at:meta.created,updated_at:meta.updated,organizer:meta.organizer||'',attendees:meta.attendees||[],htmlLink:meta.htmlLink||''}:{})}});
 }
 async function googleRoutes(request,env,path,method) {
   const state=()=>env.DB.prepare('SELECT calendar_id,calendar_name,last_sync,range_from,range_to,generation FROM dany_google_state WHERE id=1').first();
-  if(method==='GET'&&path==='/api/admin/google/status')return json({version:GOOGLE_CALENDAR_VERSION,clientId:env.GOOGLE_CALENDAR_CLIENT_ID||'',...(await state())});
+  if(method==='GET'&&path==='/api/admin/google/status'){const connection=await env.DB.prepare('SELECT refresh_token,account_email FROM dany_google_state WHERE id=1').first();return json({version:GOOGLE_CALENDAR_VERSION,clientId:env.GOOGLE_CALENDAR_CLIENT_ID||'',persistentConfigured:!!(env.GOOGLE_CALENDAR_CLIENT_ID&&env.GOOGLE_CALENDAR_CLIENT_SECRET&&env.SESSION_SECRET),connected:!!connection?.refresh_token,accountEmail:connection?.account_email||'',...(await state())});}
   if(method!=='POST')return err('Непозната операция',404);
   let body;try{body=await request.json();}catch{return err('Невалидна заявка');}
+  if(path==='/api/admin/google/connect')return googleConnect(request,env);
+  if(path==='/api/admin/google/logout')return googleLogout(env);
   if(path==='/api/admin/google/disconnect') {
     await env.DB.batch([env.DB.prepare('DELETE FROM dany_google_busy'),env.DB.prepare('UPDATE dany_google_state SET generation=generation+1,calendar_id=NULL,calendar_name=NULL,last_sync=NULL,range_from=NULL,range_to=NULL WHERE id=1')]);
     return json({ok:true});
   }
-  const accessToken=body.accessToken;
-  if(typeof accessToken!=='string'||accessToken.length<10||accessToken.length>4096||/[\s\r\n]/.test(accessToken))return err('Първо свържете Google календар.');
   try {
-    const prior=await state(),calendars=await googleCalendars(accessToken);
+    const prior=await state();
+    const accessToken=await googleAccessToken(env,body.accessToken);
+    const calendars=await googleCalendars(accessToken);
     if(path==='/api/admin/google/calendars')return json({items:calendars});
     if(path!=='/api/admin/google/sync')return err('Непозната операция',404);
     const calendar=calendars.find(c=>c.id===body.calendarId);
@@ -485,25 +498,113 @@ async function googleRoutes(request,env,path,method) {
       events.push(...data.items);if(events.length>10000)throw googleFailure('Календарът съдържа над 10 000 събития. Изберете отделен работен календар.');
       page=data.nextPageToken||'';if(page&&seen.has(page))throw googleFailure('Непълен отговор от Google. Опитайте отново.',502);seen.add(page);
     }while(page);
-    const rows=googleSegments(events,from,to),generation=prior.generation;
+    const rows=googleSegments(events,from,to).map(row=>({...row,calendar_id:calendar.id})),generation=prior.generation;
     // One transaction replaces ONLY imported blocks after every Google page succeeded.
     // Generation checks prevent concurrent sync/disconnect from publishing stale data.
     const result=await env.DB.batch([
       env.DB.prepare('DELETE FROM dany_google_busy WHERE (SELECT generation FROM dany_google_state WHERE id=1)=?').bind(generation),
-      env.DB.prepare("INSERT INTO dany_google_busy(event_id,date,time,duration_minutes,title) SELECT json_extract(value,'$.event_id'),json_extract(value,'$.date'),json_extract(value,'$.time'),json_extract(value,'$.duration_minutes'),json_extract(value,'$.title') FROM json_each(?) WHERE (SELECT generation FROM dany_google_state WHERE id=1)=?").bind(JSON.stringify(rows),generation),
+      env.DB.prepare("INSERT INTO dany_google_busy(event_id,date,time,duration_minutes,title,calendar_id,metadata) SELECT json_extract(value,'$.event_id'),json_extract(value,'$.date'),json_extract(value,'$.time'),json_extract(value,'$.duration_minutes'),json_extract(value,'$.title'),json_extract(value,'$.calendar_id'),json_extract(value,'$.metadata') FROM json_each(?) WHERE (SELECT generation FROM dany_google_state WHERE id=1)=? AND NOT EXISTS(SELECT 1 FROM dany_google_excluded e WHERE e.calendar_id=json_extract(value,'$.calendar_id') AND e.event_id=json_extract(value,'$.event_id'))").bind(JSON.stringify(rows),generation),
       env.DB.prepare('UPDATE dany_google_state SET generation=generation+1,calendar_id=?,calendar_name=?,last_sync=?,range_from=?,range_to=? WHERE id=1 AND generation=?').bind(calendar.id,calendar.name,Date.now(),from,to,generation)
     ]);
     if(result[2].meta.changes!==1)return err('Друга синхронизация приключи преди тази. Натиснете отново „Синхронизирай“.',409);
     const existing=await env.DB.prepare("SELECT date,time,kind,duration_minutes FROM slots WHERE kind='booked' AND date BETWEEN ? AND ?").bind(from,to).all();
-    const conflicts=existing.results.filter(b=>rows.some(g=>g.date===b.date&&overlaps(b.time,g,durationOf(b)))).length;
-    return json({ok:true,segments:rows.length,events:new Set(rows.map(r=>r.event_id)).size,conflicts,calendarName:calendar.name,from,to,last_sync:Date.now()});
+    const visible=(await env.DB.prepare('SELECT event_id,date,time,duration_minutes FROM dany_google_busy').all()).results;
+    const conflicts=existing.results.filter(b=>visible.some(g=>g.date===b.date&&overlaps(b.time,g,durationOf(b)))).length;
+    return json({ok:true,segments:visible.length,events:new Set(visible.map(r=>r.event_id)).size,conflicts,calendarName:calendar.name,from,to,last_sync:Date.now()});
   }catch(e){if(e.googleStatus)return err(e.message,e.googleStatus);return err('Синхронизацията не завърши. Опитайте отново.',502);}
+}
+
+// Server-side offline OAuth. Refresh tokens and PKCE verifiers are AES-GCM encrypted.
+const GOOGLE_REDIRECT_URI='https://dany-style.danystyle.workers.dev/api/google/callback';
+const googleB64url=bytes=>b64(bytes).replaceAll('+','-').replaceAll('/','_').replaceAll('=','');
+async function googleCrypt(env,value,decode=false){
+ if(!env.SESSION_SECRET)throw googleFailure('Липсва ключ за защита на Google връзката.',503);
+ const raw=await crypto.subtle.digest('SHA-256',new TextEncoder().encode('dany-google-oauth-v2:'+env.SESSION_SECRET));
+ const key=await crypto.subtle.importKey('raw',raw,'AES-GCM',false,['encrypt','decrypt']);
+ if(!decode){const iv=crypto.getRandomValues(new Uint8Array(12));const bytes=new Uint8Array(await crypto.subtle.encrypt({name:'AES-GCM',iv},key,new TextEncoder().encode(value)));return b64(iv)+'.'+b64(bytes);}
+ const [iv,data]=value.split('.');const bytes=s=>Uint8Array.from(atob(s),x=>x.charCodeAt(0));
+ return new TextDecoder().decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:bytes(iv)},key,bytes(data)));
+}
+async function googleTokenRequest(env,params){
+ if(!env.GOOGLE_CALENDAR_CLIENT_ID||!env.GOOGLE_CALENDAR_CLIENT_SECRET)throw googleFailure('Добавете GOOGLE_CALENDAR_CLIENT_SECRET в Cloudflare, за да запомним Google връзката.',503);
+ let r;try{r=await fetch('https://oauth2.googleapis.com/token',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({client_id:env.GOOGLE_CALENDAR_CLIENT_ID,client_secret:env.GOOGLE_CALENDAR_CLIENT_SECRET,...params}),signal:AbortSignal.timeout(20000)});}catch{throw googleFailure('Няма връзка с Google. Опитайте отново.',502)}
+ const data=await r.json().catch(()=>({}));
+ if(!r.ok||!data.access_token){if(data.error==='invalid_grant')throw Object.assign(googleFailure('Google разрешението е изтекло или отнето. Свържете Google календара отново.',400),{googleExpired:true});throw googleFailure('Google отказа свързването. Проверете Client secret и разрешения адрес за връщане.',400);}
+ return data;
+}
+async function googleAccessToken(env,legacyToken){
+ const c=await env.DB.prepare('SELECT refresh_token,connection_version FROM dany_google_state WHERE id=1').first();
+ // Version 1 pages remain usable during a staged deployment, but never override a stored connection.
+ if(!c?.refresh_token){if(typeof legacyToken==='string'&&legacyToken.length>=10&&legacyToken.length<=4096&&!/\s/.test(legacyToken))return legacyToken;throw googleFailure('Свържете Google календара, за да продължите.');}
+ let refreshToken;try{refreshToken=await googleCrypt(env,c.refresh_token,true)}catch{throw googleFailure('Запазената Google връзка не може да се отвори. Свържете календара отново.');}
+ let data;try{data=await googleTokenRequest(env,{grant_type:'refresh_token',refresh_token:refreshToken});}catch(e){if(e.googleExpired)await env.DB.prepare('UPDATE dany_google_state SET refresh_token=NULL,connection_version=connection_version+1,generation=generation+1 WHERE id=1 AND connection_version=?').bind(c.connection_version).run();throw e;}
+ const current=await env.DB.prepare('SELECT connection_version FROM dany_google_state WHERE id=1').first();
+ if(current.connection_version!==c.connection_version)throw googleFailure('Google връзката е променена. Опитайте отново.',409);
+ if(data.refresh_token)await env.DB.prepare('UPDATE dany_google_state SET refresh_token=? WHERE id=1 AND connection_version=?').bind(await googleCrypt(env,data.refresh_token),c.connection_version).run();
+ return data.access_token;
+}
+async function googleConnect(request,env){
+ if(!env.GOOGLE_CALENDAR_CLIENT_ID||!env.GOOGLE_CALENDAR_CLIENT_SECRET)return err('Добавете GOOGLE_CALENDAR_CLIENT_SECRET в Cloudflare и разрешения redirect URI в Google Cloud.',503);
+ const origin=request.headers.get('Origin')||'https://www.dany.style';
+ if(!['https://www.dany.style','https://dany.style'].includes(origin))return err('Свържете календара от админ страницата на dany.style.',403);
+ const connection=await env.DB.prepare('SELECT connection_version FROM dany_google_state WHERE id=1').first();
+ const state=googleB64url(crypto.getRandomValues(new Uint8Array(32))),verifier=googleB64url(crypto.getRandomValues(new Uint8Array(32)));
+ const challenge=googleB64url(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(verifier))));
+ await env.DB.batch([env.DB.prepare('DELETE FROM dany_google_oauth'),env.DB.prepare('INSERT INTO dany_google_oauth(state,verifier,origin,expires,connection_version) VALUES(?,?,?,?,?)').bind(state,await googleCrypt(env,verifier),origin,Date.now()+600000,connection.connection_version)]);
+ const params=new URLSearchParams({client_id:env.GOOGLE_CALENDAR_CLIENT_ID,redirect_uri:GOOGLE_REDIRECT_URI,response_type:'code',scope:'openid email https://www.googleapis.com/auth/calendar.readonly',access_type:'offline',prompt:'consent select_account',state,code_challenge:challenge,code_challenge_method:'S256'});
+ return json({url:'https://accounts.google.com/o/oauth2/v2/auth?'+params});
+}
+function googleCallbackPage(origin,ok,message){
+ const escape=s=>s.replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+ const nonce=crypto.randomUUID();
+ return new Response('<!doctype html><html lang="bg"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Google Calendar — Dany Style</title><p>'+escape(message)+'</p><p><a href="'+escape(origin)+'/admin.html">Върни се в админ панела</a></p><script nonce="'+nonce+'">if(window.opener){window.opener.postMessage({type:"dany-google-connected",ok:'+JSON.stringify(ok)+',message:'+JSON.stringify(message)+'},'+JSON.stringify(origin)+');window.close();}</script></html>',{status:ok?200:400,headers:{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store','Referrer-Policy':'no-referrer','Content-Security-Policy':"default-src 'none'; script-src 'nonce-"+nonce+"'; base-uri 'none'; frame-ancestors 'none'"}});
+}
+async function googleCallback(request,env){
+ await ensureScheduleSchema(env.DB);
+ const url=new URL(request.url),state=url.searchParams.get('state');
+ if(!state||state.length>100)return googleCallbackPage('https://www.dany.style',false,'Невалидна Google заявка. Започнете свързването от админ панела.');
+ const pending=await env.DB.prepare('DELETE FROM dany_google_oauth WHERE state=? RETURNING verifier,origin,expires,connection_version').bind(state).first();
+ if(!pending||pending.expires<Date.now())return googleCallbackPage('https://www.dany.style',false,'Свързването е изтекло. Опитайте отново от админ панела.');
+ const origin=pending.origin;
+ try{
+  if(url.searchParams.get('error'))throw googleFailure('Достъпът не е разрешен. Върнете се и свържете календара отново.');
+  const code=url.searchParams.get('code');if(!code||code.length>4096)throw googleFailure('Липсва Google код за свързване.');
+  const data=await googleTokenRequest(env,{grant_type:'authorization_code',code,redirect_uri:GOOGLE_REDIRECT_URI,code_verifier:await googleCrypt(env,pending.verifier,true)});
+  if(!String(data.scope||'').split(' ').includes('https://www.googleapis.com/auth/calendar.readonly'))throw googleFailure('Разрешете четене на Google Calendar.');
+  if(!data.refresh_token)throw googleFailure('Google не върна разрешение за запомнена връзка. Опитайте свързването отново.');
+  const r=await fetch('https://openidconnect.googleapis.com/v1/userinfo',{headers:{Authorization:'Bearer '+data.access_token},signal:AbortSignal.timeout(15000)});
+  const profile=r.ok?await r.json():{};if(!profile.email||!profile.email_verified)throw googleFailure('Не можем да потвърдим Google акаунта. Свържете отново.');
+  const updated=await env.DB.prepare('UPDATE dany_google_state SET refresh_token=?,account_email=?,connection_version=connection_version+1,generation=generation+1 WHERE id=1 AND connection_version=?').bind(await googleCrypt(env,data.refresh_token),safe(profile.email,250),pending.connection_version).run();
+  if(!updated.meta.changes)throw googleFailure('Връзката е променена в друг прозорец. Свържете отново.');
+  return googleCallbackPage(origin,true,'Google акаунтът е свързан и запомнен. Върнете се в админ панела и изберете календар.');
+ }catch(e){return googleCallbackPage(origin,false,e.googleStatus?e.message:'Свързването не завърши. Опитайте отново от админ панела.');}
+}
+async function googleLogout(env){
+ const connection=await env.DB.prepare('SELECT refresh_token FROM dany_google_state WHERE id=1').first();
+ await env.DB.batch([env.DB.prepare('DELETE FROM dany_google_oauth'),env.DB.prepare('UPDATE dany_google_state SET refresh_token=NULL,account_email=NULL,connection_version=connection_version+1,generation=generation+1 WHERE id=1')]);
+ let revoked=false;
+ if(connection?.refresh_token){try{const token=await googleCrypt(env,connection.refresh_token,true);const r=await fetch('https://oauth2.googleapis.com/revoke',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({token}),signal:AbortSignal.timeout(10000)});revoked=r.ok;}catch{}}
+ return json({ok:true,revoked,importsPreserved:true});
+}
+async function cancelGoogleBooking(env,b){
+ if(typeof b.eventId!=='string'||b.eventId.length>1024||typeof b.calendarId!=='string'||b.calendarId.length>1024)return null;
+ const booking=await env.DB.prepare('SELECT * FROM dany_google_busy WHERE event_id=? AND COALESCE(calendar_id,(SELECT calendar_id FROM dany_google_state WHERE id=1))=? ORDER BY date,time LIMIT 1').bind(b.eventId,b.calendarId).first();
+ if(!booking)return null;
+ const result=await env.DB.batch([
+  env.DB.prepare('INSERT OR IGNORE INTO dany_google_excluded(calendar_id,event_id,cancelled_at) SELECT ?,?,? WHERE EXISTS(SELECT 1 FROM dany_google_busy WHERE event_id=? AND COALESCE(calendar_id,(SELECT calendar_id FROM dany_google_state WHERE id=1))=?)').bind(b.calendarId,b.eventId,Date.now(),b.eventId,b.calendarId),
+  env.DB.prepare('DELETE FROM dany_google_busy WHERE event_id=? AND COALESCE(calendar_id,(SELECT calendar_id FROM dany_google_state WHERE id=1))=?').bind(b.eventId,b.calendarId),
+  env.DB.prepare('UPDATE dany_google_state SET generation=generation+1 WHERE id=1')
+ ]);
+ if(!result[0].meta.changes)return null;
+ const smsId=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(b.calendarId+'\n'+b.eventId))),x=>x.toString(16).padStart(2,'0')).join('').slice(0,32);
+ return {id:'g-'+smsId,date:booking.date,time:booking.time,name:booking.title,service:'Google Calendar',duration_minutes:booking.duration_minutes,email:'',phone:''};
 }
 
 
 async function handle(request, env) {
   const url = new URL(request.url), path = url.pathname, method = request.method, ip = request.headers.get("CF-Connecting-IP") || "unknown";
   if (!env.DB) return err("\u041B\u0438\u043F\u0441\u0432\u0430 D1 \u0431\u0430\u0437\u0430 \u0434\u0430\u043D\u043D\u0438", 503);
+  if(method==="GET"&&path==="/api/google/callback")return googleCallback(request,env);
   if(method==="POST"&&path==="/api/analytics/event")return collectAnalytics(request,env);
   if (method === "GET" && path === "/api/schedule") {await ensureAnalyticsReady(env.DB);return json({...scheduleInfo,smsVersion:3,analyticsVisitVersion:7,analyticsVisitorGroupingVersion:1,analyticsDayTimeZone:"Europe/Sofia",analyticsReset:ANALYTICS_RESET,smsEnabled:smsConfigured(env),smsLimit:smsLimit(env)});}
   if (method === "GET" && path === "/api/calendar") {
@@ -599,25 +700,29 @@ async function handle(request, env) {
       if (!validDate(from) || !validDate(to) || from > to || Date.parse(to) - Date.parse(from) > 35 * 864e5) return err("\u041D\u0435\u0432\u0430\u043B\u0438\u0434\u0435\u043D \u043F\u0435\u0440\u0438\u043E\u0434");
       const rows = await env.DB.prepare("SELECT date,time,kind,id,name,phone,email,service,duration_minutes,created_at,source FROM slots WHERE date BETWEEN ? AND ? ORDER BY date,time").bind(from, to).all();
       const combined=[...rows.results,...await googleBusyRows(env.DB,from,to,true)].sort((a,b)=>(a.date+a.time).localeCompare(b.date+b.time));
-      return json({ ...scheduleInfo, googleCalendarVersion:1,items: combined.map(row=>({...row,duration_minutes:durationOf(row)})), occupied:expandSlots(combined) });
+      return json({ ...scheduleInfo, googleCalendarVersion:2,allCancellationVersion:2,items: combined.map(row=>({...row,duration_minutes:durationOf(row)})), occupied:expandSlots(combined) });
     }
     if (method === "POST") {
       const b = await request.json(), date = safe(b.date, 10), time = safe(b.time, 5);
       if (path === "/api/admin/cancel") {
-        if (!b.id) return err("\u041B\u0438\u043F\u0441\u0432\u0430 \u043D\u043E\u043C\u0435\u0440");
+        if (!b.id && b.source!=="google") return err("\u041B\u0438\u043F\u0441\u0432\u0430 \u043D\u043E\u043C\u0435\u0440");
         if (b.reason !== undefined && (typeof b.reason !== "string" || b.reason.length > 2000)) return err("Причината трябва да е текст до 2000 знака.");
         const reason = safe(b.reason,2000);
         // Delete and return the original booking in one atomic statement. A repeated
         // or concurrent cancellation cannot delete a new booking or send twice.
-        const booking = await env.DB.prepare("DELETE FROM slots WHERE id=? AND kind='booked' RETURNING id,date,time,name,phone,email,service,duration_minutes").bind(safe(b.id,100)).first();
+        if(b.email!==undefined&&(typeof b.email!=='string'||b.email.length>160||!validEmail(b.email.trim())))return err('Невалиден клиентски имейл.');
+        if(b.phone!==undefined&&(typeof b.phone!=='string'||b.phone.length>30))return err('Невалиден клиентски телефон.');
+        const booking = b.source==='google'?await cancelGoogleBooking(env,b):await env.DB.prepare("DELETE FROM slots WHERE id=? AND kind='booked' RETURNING id,date,time,name,phone,email,service,duration_minutes").bind(safe(b.id,100)).first();
         if (!booking) return err("Резервацията вече е отменена или не съществува.",404);
+        if(b.email!==undefined)booking.email=b.email.trim();
+        if(b.phone!==undefined)booking.phone=b.phone.trim();
         let clientEmailStatus = "not_provided";
         if (booking.email) {
-          const sent = await sendMail(env,"Отменена резервация Dany Style — "+booking.date+" "+booking.time,
-            `Име: ${booking.name || ""}\nДата: ${booking.date}\nЧас: ${booking.time}\nПродължителност: ${durationOf(booking)} мин.\nУслуга: ${booking.service || ""}`,booking.email,[],{reason});
+          let sent=false;try{sent = await sendMail(env,"Отменена резервация Dany Style — "+booking.date+" "+booking.time,
+            `Име: ${booking.name || ""}\nДата: ${booking.date}\nЧас: ${booking.time}\nПродължителност: ${durationOf(booking)} мин.\nУслуга: ${booking.service || ""}`,booking.email,[],{reason},{});}catch{}
           clientEmailStatus = sent ? "sent" : "failed";
         }
-        const sms=await notifySms(env,"cancelled",booking);
+        let sms;try{sms=await notifySms(env,"cancelled",booking)}catch{sms={enabled:true,client:'unconfirmed'}};
         return json({ ok: true, cancelled:true, clientEmailStatus, sms });
       }
       if (!validDate(date)) return err("\u041D\u0435\u0432\u0430\u043B\u0438\u0434\u043D\u0430 \u0434\u0430\u0442\u0430");
