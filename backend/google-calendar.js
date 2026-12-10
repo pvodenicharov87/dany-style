@@ -6,7 +6,7 @@ async function ensureGoogleSchema(db) {
   await db.prepare('CREATE INDEX IF NOT EXISTS dany_google_busy_date ON dany_google_busy(date)').run();
   await db.prepare('CREATE TABLE IF NOT EXISTS dany_google_state (id INTEGER PRIMARY KEY CHECK(id=1),generation INTEGER NOT NULL DEFAULT 0,calendar_id TEXT,calendar_name TEXT,last_sync INTEGER,range_from TEXT,range_to TEXT)').run();
   await db.prepare('INSERT OR IGNORE INTO dany_google_state(id,generation) VALUES(1,0)').run();
-  for(const [table,fields] of [['dany_google_busy',[['calendar_id','TEXT'],['metadata','TEXT']]],['dany_google_state',[['refresh_token','TEXT'],['account_email','TEXT'],['connection_version','INTEGER NOT NULL DEFAULT 0'],['auto_last_attempt','INTEGER'],['auto_last_success','INTEGER'],['auto_error','TEXT']]]]) {
+  for(const [table,fields] of [['dany_google_busy',[['calendar_id','TEXT'],['metadata','TEXT'],['entry_type',"TEXT NOT NULL DEFAULT 'reservation'"],['review_state',"TEXT NOT NULL DEFAULT 'accepted'"]]],['dany_google_state',[['refresh_token','TEXT'],['account_email','TEXT'],['connection_version','INTEGER NOT NULL DEFAULT 0'],['auto_last_attempt','INTEGER'],['auto_last_success','INTEGER'],['auto_error','TEXT']]]]) {
     const columns=await db.prepare('PRAGMA table_info('+table+')').all();
     for(const [name,type] of fields)if(!columns.results.some(c=>c.name===name)){
       try{await db.prepare('ALTER TABLE '+table+' ADD COLUMN '+name+' '+type).run()}
@@ -15,6 +15,12 @@ async function ensureGoogleSchema(db) {
   }
   await db.prepare('CREATE TABLE IF NOT EXISTS dany_google_excluded(calendar_id TEXT NOT NULL,event_id TEXT NOT NULL,cancelled_at INTEGER NOT NULL,PRIMARY KEY(calendar_id,event_id))').run();
   await db.prepare('CREATE TABLE IF NOT EXISTS dany_google_oauth(state TEXT PRIMARY KEY,verifier TEXT NOT NULL,origin TEXT NOT NULL,expires INTEGER NOT NULL,connection_version INTEGER NOT NULL)').run();
+  await db.prepare('CREATE TABLE IF NOT EXISTS dany_closed_days(date TEXT PRIMARY KEY,created_at INTEGER NOT NULL)').run();
+  await db.prepare('CREATE TABLE IF NOT EXISTS dany_google_approved(calendar_id TEXT NOT NULL,event_id TEXT NOT NULL,PRIMARY KEY(calendar_id,event_id))').run();
+  await db.prepare('CREATE TABLE IF NOT EXISTS dany_google_released_days(calendar_id TEXT NOT NULL,event_id TEXT NOT NULL,date TEXT NOT NULL,PRIMARY KEY(calendar_id,event_id,date))').run();
+  await db.prepare("UPDATE dany_google_busy SET entry_type='block' WHERE time='00:00' AND duration_minutes>=1439").run();
+  // Recover complete legacy manual-day closures without guessing from Google appointments.
+  await db.prepare("INSERT OR IGNORE INTO dany_closed_days(date,created_at) SELECT date,0 FROM slots WHERE kind='blocked' AND time IN ('10:00','10:30','11:00','11:30','12:00','12:30','13:00','13:30','14:00','14:30','15:00','15:30','16:00','16:30','17:00') GROUP BY date HAVING COUNT(DISTINCT time)=15").run();
 }
 function googleFailure(message,status=400) {return Object.assign(new Error(message),{googleStatus:status});}
 async function googleGet(path,accessToken) {
@@ -53,7 +59,7 @@ function googleSegments(events,from,to) {
     const metadata=JSON.stringify({description:safe(event.description,10000),location:safe(event.location,1000),start:event.start,end:event.end,created:event.created||null,updated:event.updated||null,organizer:safe(event.organizer?.email,250),attendees:(event.attendees||[]).slice(0,100).map(a=>({name:safe(a.displayName,250),email:safe(a.email,250),responseStatus:a.responseStatus||''})),htmlLink:/^https:\/\/(?:calendar\.google\.com|www\.google\.com)\//.test(event.htmlLink||'')?event.htmlLink:''});
     if(event.start?.date&&event.end?.date) {
       if(!validDate(event.start.date)||!validDate(event.end.date)||event.end.date<=event.start.date)throw googleFailure('Google върна невалидно целодневно събитие.',502);
-      for(let day=event.start.date<from?from:event.start.date;day<event.end.date&&day<=to;day=googleNextDay(day))out.push({event_id:event.id,date:day,time:'00:00',duration_minutes:1440,title,metadata});
+      for(let day=event.start.date<from?from:event.start.date;day<event.end.date&&day<=to;day=googleNextDay(day))out.push({event_id:event.id,date:day,time:'00:00',duration_minutes:1440,title,metadata,entry_type:'block'});
     }else {
       const a=event.start?.dateTime,b=event.end?.dateTime;
       // RFC3339 timestamps must include an offset. Never interpret in server-local time.
@@ -64,7 +70,7 @@ function googleSegments(events,from,to) {
         let finish=day===last?googleMinute(end)+(end.getUTCSeconds()||end.getUTCMilliseconds()?1:0):1440;
         // During the autumn repeated hour, reserve the entire ambiguous hour.
         if(first===last&&day===first&&(end-start)/60000>finish-begin+1){const low=Math.min(begin,finish),high=Math.max(begin,finish);begin=Math.floor(low/60)*60;finish=Math.min(1440,Math.ceil((high+1)/60)*60);}
-        if(finish>begin)out.push({event_id:event.id,date:day,time:String(Math.floor(begin/60)).padStart(2,'0')+':'+String(begin%60).padStart(2,'0'),duration_minutes:finish-begin,title,metadata});
+        if(finish>begin)out.push({event_id:event.id,date:day,time:String(Math.floor(begin/60)).padStart(2,'0')+':'+String(begin%60).padStart(2,'0'),duration_minutes:finish-begin,title,metadata,entry_type:(begin===0&&finish>=1439?'block':'reservation')});
       }
     }
     if(out.length>10000)throw googleFailure('Календарът е твърде голям за еднократен импорт. Изберете отделен работен календар.');
@@ -72,15 +78,16 @@ function googleSegments(events,from,to) {
   return out;
 }
 async function googleBusyRows(db,from,to,admin=false) {
-  const rows=await db.prepare('SELECT date,time,duration_minutes'+(admin?',event_id,title,metadata,calendar_id':'')+' FROM dany_google_busy WHERE date BETWEEN ? AND ? ORDER BY date,time').bind(from,to).all();
+  const rows=await db.prepare('SELECT date,time,duration_minutes'+(admin?',event_id,title,metadata,calendar_id,entry_type,review_state':'')+' FROM dany_google_busy WHERE date BETWEEN ? AND ? ORDER BY date,time').bind(from,to).all();
   const selected=admin?await db.prepare('SELECT calendar_id FROM dany_google_state WHERE id=1').first():null;
-  return rows.results.map(row=>{let meta={};try{meta=JSON.parse(row.metadata||'{}')}catch{};return {date:row.date,time:row.time,duration_minutes:row.duration_minutes,kind:'google',...(admin?{id:'google:'+row.event_id+':'+row.date,event_id:row.event_id,calendar_id:row.calendar_id||selected?.calendar_id||'',name:row.title,service:meta.description||'Google Calendar',source:'google',description:meta.description||'',location:meta.location||'',googleStart:meta.start||null,googleEnd:meta.end||null,created_at:meta.created,updated_at:meta.updated,organizer:meta.organizer||'',attendees:meta.attendees||[],htmlLink:meta.htmlLink||''}:{})}});
+  return rows.results.map(row=>{let meta={};try{meta=JSON.parse(row.metadata||'{}')}catch{};return {date:row.date,time:row.time,duration_minutes:row.duration_minutes,kind:admin?(row.entry_type==='block'?'google_block':row.review_state==='pending'?'google_pending':'google'):'google',...(admin?{id:'google:'+row.event_id+':'+row.date,event_id:row.event_id,calendar_id:row.calendar_id||selected?.calendar_id||'',name:row.title,service:meta.description||'Google Calendar',source:'google',entry_type:row.entry_type,review_state:row.review_state,description:meta.description||'',location:meta.location||'',googleStart:meta.start||null,googleEnd:meta.end||null,created_at:meta.created,updated_at:meta.updated,organizer:meta.organizer||'',attendees:meta.attendees||[],htmlLink:meta.htmlLink||''}:{})}});
 }
 async function googleRoutes(request,env,path,method) {
   const state=()=>env.DB.prepare('SELECT calendar_id,calendar_name,last_sync,range_from,range_to,generation,auto_last_attempt,auto_last_success,auto_error FROM dany_google_state WHERE id=1').first();
   if(method==='GET'&&path==='/api/admin/google/status'){const connection=await env.DB.prepare('SELECT refresh_token,account_email FROM dany_google_state WHERE id=1').first();return json({version:GOOGLE_CALENDAR_VERSION,autoSyncVersion:1,autoIntervalMinutes:15,clientId:env.GOOGLE_CALENDAR_CLIENT_ID||'',persistentConfigured:!!(env.GOOGLE_CALENDAR_CLIENT_ID&&env.GOOGLE_CALENDAR_CLIENT_SECRET&&env.SESSION_SECRET),connected:!!connection?.refresh_token,accountEmail:connection?.account_email||'',...(await state())});}
   if(method!=='POST')return err('Непозната операция',404);
   let body;try{body=await request.json();}catch{return err('Невалидна заявка');}
+  if(path==='/api/admin/google/review')return reviewGoogleBooking(env,body);
   if(path==='/api/admin/google/connect')return googleConnect(request,env);
   if(path==='/api/admin/google/logout')return googleLogout(env);
   if(path==='/api/admin/google/disconnect') {
@@ -115,7 +122,7 @@ async function googleRoutes(request,env,path,method) {
     // Generation checks prevent concurrent sync/disconnect from publishing stale data.
     const result=await env.DB.batch([
       env.DB.prepare('DELETE FROM dany_google_busy WHERE (SELECT generation FROM dany_google_state WHERE id=1)=?').bind(generation),
-      env.DB.prepare("INSERT INTO dany_google_busy(event_id,date,time,duration_minutes,title,calendar_id,metadata) SELECT json_extract(value,'$.event_id'),json_extract(value,'$.date'),json_extract(value,'$.time'),json_extract(value,'$.duration_minutes'),json_extract(value,'$.title'),json_extract(value,'$.calendar_id'),json_extract(value,'$.metadata') FROM json_each(?) WHERE (SELECT generation FROM dany_google_state WHERE id=1)=? AND NOT EXISTS(SELECT 1 FROM dany_google_excluded e WHERE e.calendar_id=json_extract(value,'$.calendar_id') AND e.event_id=json_extract(value,'$.event_id'))").bind(JSON.stringify(rows),generation),
+      env.DB.prepare("INSERT INTO dany_google_busy(event_id,date,time,duration_minutes,title,calendar_id,metadata,entry_type,review_state) SELECT json_extract(value,'$.event_id'),json_extract(value,'$.date'),json_extract(value,'$.time'),json_extract(value,'$.duration_minutes'),json_extract(value,'$.title'),json_extract(value,'$.calendar_id'),json_extract(value,'$.metadata'),json_extract(value,'$.entry_type'),CASE WHEN json_extract(value,'$.entry_type')='reservation' AND EXISTS(SELECT 1 FROM dany_closed_days d WHERE d.date=json_extract(value,'$.date')) AND NOT EXISTS(SELECT 1 FROM dany_google_approved a WHERE a.calendar_id=json_extract(value,'$.calendar_id') AND a.event_id=json_extract(value,'$.event_id')) THEN 'pending' ELSE 'accepted' END FROM json_each(?) WHERE (SELECT generation FROM dany_google_state WHERE id=1)=? AND NOT EXISTS(SELECT 1 FROM dany_google_excluded e WHERE e.calendar_id=json_extract(value,'$.calendar_id') AND e.event_id=json_extract(value,'$.event_id')) AND NOT EXISTS(SELECT 1 FROM dany_google_released_days r WHERE r.calendar_id=json_extract(value,'$.calendar_id') AND r.event_id=json_extract(value,'$.event_id') AND r.date=json_extract(value,'$.date') AND json_extract(value,'$.entry_type')='block')").bind(JSON.stringify(rows),generation),
       env.DB.prepare('UPDATE dany_google_state SET generation=generation+1,auto_last_attempt=CASE WHEN calendar_id IS ? THEN auto_last_attempt ELSE NULL END,auto_last_success=CASE WHEN calendar_id IS ? THEN auto_last_success ELSE NULL END,auto_error=CASE WHEN calendar_id IS ? THEN auto_error ELSE NULL END,calendar_id=?,calendar_name=?,last_sync=?,range_from=?,range_to=? WHERE id=1 AND generation=?').bind(calendar.id,calendar.id,calendar.id,calendar.id,calendar.name,Date.now(),from,to,generation)
     ]);
     if(result[2].meta.changes!==1)return err('Друга синхронизация приключи преди тази. Натиснете отново „Синхронизирай“.',409);
