@@ -34,10 +34,11 @@ async function verify(token, secret) {
   }
 }
 __name(verify, "verify");
-async function sendMail(env, subject, body, clientEmail, attachments = [], cancellation = null) {
-  if (!env.RESEND_API_KEY || !env.MAIL_FROM) return false;
+async function sendMail(env, subject, body, clientEmail, attachments = [], cancellation = null, delivery = null) {
+  if (delivery) Object.assign(delivery,{adminAttempted:0,adminAccepted:0,clientAttempted:false,clientAccepted:false,failures:[]});
+  if (!env.RESEND_API_KEY || !env.MAIL_FROM) {if(delivery)delivery.failures.push({role:"configuration",code:"email_not_configured"});return false;}
   const recipients = [...new Set((env.NOTIFY_EMAILS || "").split(",").map(x => x.trim()).filter(Boolean))];
-  if (!recipients.length && !cancellation) return false;
+  if (!recipients.length && !cancellation) {if(delivery)delivery.failures.push({role:"configuration",code:"notify_recipients_missing"});return false;}
   const text = body.split("\n").filter(line => !/^Номер:/.test(line)).join("\n");
   const fields = {};
   for (const line of text.split("\n")) {
@@ -64,7 +65,8 @@ async function sendMail(env, subject, body, clientEmail, attachments = [], cance
   const clientText = ["Dany Style", "", greeting, "", intro, "", ...details.map(([label,value]) => label + ": " + value), ...(booking ? ["Адрес: гр. Пловдив, ж.к. Тракия, ул. Съединение 45"] : []), ...(cancellation ? ["", reason] : []), "", closing, "", signature, "https://www.dany.style/"].join("\n");
   const escape = value => String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
   const html = `<!doctype html><html lang="bg"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head><body style="margin:0;padding:0;background:#fbf5f7;color:#493641;font-family:Arial,sans-serif"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#fbf5f7"><tr><td align="center" style="padding:24px 12px"><table role="presentation" width="560" cellpadding="0" cellspacing="0" style="width:100%;max-width:560px;background:#ffffff;border:1px solid #eedde4;border-radius:16px"><tr><td style="padding:28px 24px 20px;border-bottom:1px solid #eedde4"><table role="presentation" cellpadding="0" cellspacing="0"><tr><td><img src="https://www.dany.style/assets/home-0.png" width="72" height="72" alt="Лого Dany Style" style="display:block;width:72px;height:72px;border:0"></td><td style="padding-left:16px"><strong style="font-family:Georgia,serif;font-size:27px;color:#8b526c">Dany Style</strong><br><span style="font-size:13px;color:#77616d">Подологична грижа · Даниела Ангелова</span></td></tr></table></td></tr><tr><td style="padding:26px 24px;font-size:16px;line-height:1.65"><p style="margin:0 0 18px">${escape(greeting)}</p><p style="margin:0 0 22px">${escape(intro)}</p><table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#fcf4f7;border-radius:10px">${details.map(([label,value]) => `<tr><td style="padding:10px 14px;vertical-align:top;font-size:14px;color:#765368;width:34%">${escape(label)}</td><td style="padding:10px 14px;font-size:15px;overflow-wrap:anywhere">${escape(value)}</td></tr>`).join("")}</table>${booking ? '<p style="font-size:14px;color:#77616d;margin:18px 0">гр. Пловдив, ж.к. Тракия<br>ул. Съединение 45</p>' : ''}${cancellation ? `<p style="margin:22px 0;white-space:pre-wrap;overflow-wrap:anywhere">${escape(reason)}</p>` : ""}<p style="margin:22px 0">${escape(closing)}</p>${cancellation ? '<p style="margin:22px 0"><a href="https://www.dany.style/#rezervacii" style="display:inline-block;background:#8b526c;color:#fff;padding:12px 18px;border-radius:8px;text-decoration:none">Изберете нов час</a></p>' : ""}<p style="margin:0">Поздрави,<br><strong style="color:#8b526c">Даниела Ангелова</strong><br><span style="font-size:14px;color:#77616d">Подолог | Dany Style</span></p></td></tr><tr><td style="padding:18px 24px;border-top:1px solid #eedde4;font-size:13px;color:#77616d"><a href="tel:+359897001475" style="color:#8b526c">0897 001 475</a> &nbsp;·&nbsp; <a href="https://www.dany.style/" style="color:#8b526c">www.dany.style</a></td></tr></table></td></tr></table></body></html>`;
-  const send = async (to, sub, plain, files = [], markup) => {
+  const send = async (to, sub, plain, files = [], markup, role = "admin") => {
+    if(delivery){if(role==="client")delivery.clientAttempted=true;else delivery.adminAttempted++;}
     try {
       const payload = {from: env.MAIL_FROM, to: [to], subject: sub, text: plain};
       if (files.length) payload.attachments = files;
@@ -72,20 +74,64 @@ async function sendMail(env, subject, body, clientEmail, attachments = [], cance
       const response = await fetch("https://api.resend.com/emails", {
         method: "POST",
         headers: {Authorization: "Bearer " + env.RESEND_API_KEY, "Content-Type": "application/json"},
-        body: JSON.stringify(payload)
+        body: JSON.stringify(payload),
+        ...(delivery ? {signal:AbortSignal.timeout(15000)} : {})
       });
-      if (!response.ok) console.error("Email provider error", response.status);
+      if (!response.ok) {
+        console.error("Email provider error", response.status);
+        if(delivery){
+          const detail=await response.json().catch(()=>({}));
+          const code=homeMailErrorCode(response.status,detail);
+          delivery.failures.push({role,status:response.status,code});
+          console.error("DanyStyle home email",JSON.stringify({role,status:response.status,code}));
+        }
+      }else if(delivery){if(role==="client")delivery.clientAccepted=true;else delivery.adminAccepted++;}
       return response.ok;
-    } catch {
+    } catch(e) {
       console.error("Email delivery request failed");
+      if(delivery)delivery.failures.push({role,code:e?.name==="TimeoutError"||e?.name==="AbortError"?"email_request_timeout":"email_network_error"});
       return false;
     }
   };
   const results = cancellation ? [] : await Promise.all(recipients.map(to => send(to, subject, text, attachments)));
-  const clientSent = clientEmail ? await send(clientEmail, clientSubject, clientText, [], html) : true;
+  const clientSent = clientEmail ? await send(clientEmail, clientSubject, clientText, [], html, "client") : true;
   return results.every(Boolean) && clientSent;
 }
 __name(sendMail, "sendMail");
+
+// Only return allowlisted categories: never provider text, addresses, form data or keys.
+function homeMailErrorCode(status,detail){
+ const name=String(detail?.name||detail?.code||"");
+ const message=String(detail?.message||"");
+ if(status===401||/api key.*(?:invalid|not active|suspended)|invalid.*api key/i.test(message))return "invalid_api_key";
+ if(/only send testing emails|testing emails.*own email/i.test(message))return "test_mode_restriction";
+ if(/domain.*not verified|verify.*domain|sender.*not verified/i.test(message))return "unverified_sender";
+ if(["daily_quota_exceeded","monthly_quota_exceeded","rate_limit_exceeded","invalid_attachment"].includes(name))return name;
+ if(status===429)return "email_limit_exceeded";
+ if(status>=500)return "provider_unavailable";
+ return "provider_rejected";
+}
+function homeMailError(delivery){
+ const failed=delivery.failures.find(x=>x.role!=="client")||delivery.failures[0];
+ const code=failed?.code||"provider_rejected";
+ const messages={
+  email_not_configured:"Изпращането на имейли още не е настроено.",
+  notify_recipients_missing:"Няма настроен получател за заявките.",
+  invalid_api_key:"Ключът за изпращане на имейли е невалиден или неактивен.",
+  test_mode_restriction:"Имейл услугата е ограничена до тестови получатели.",
+  unverified_sender:"Домейнът на имейл изпращача не е потвърден при доставчика.",
+  daily_quota_exceeded:"Дневният лимит за имейли е достигнат.",
+  monthly_quota_exceeded:"Месечният лимит за имейли е достигнат.",
+  rate_limit_exceeded:"Твърде много имейли се изпращат едновременно. Опитайте след малко.",
+  email_limit_exceeded:"Достигнат е лимит на имейл услугата.",
+  invalid_attachment:"Имейл услугата отказа приложената снимка.",
+  provider_unavailable:"Имейл услугата е временно недостъпна.",
+  email_request_timeout:"Имейл услугата не отговори навреме.",
+  email_network_error:"Няма връзка с имейл услугата.",
+  provider_rejected:"Имейл услугата отказа изпращането."
+ };
+ return (messages[code]||messages.provider_rejected)+" Код: "+code+". За връзка: 0897 001 475.";
+}
 
 const minutes = t => Number(t.slice(0,2))*60+Number(t.slice(3));
 const durationOf = row => Number(row.duration_minutes) > 0 ? Number(row.duration_minutes) : (row.kind === "booked" || LEGACY_TIMES.includes(row.time) ? 90 : 60);
@@ -95,6 +141,7 @@ const expandSlots = rows => rows.flatMap(row => TIMES.filter(time=>overlaps(time
 const schemaChecks = new WeakMap();
 async function ensureScheduleSchema(db) {
   if (!schemaChecks.has(db)) schemaChecks.set(db,(async()=>{
+    await ensureGoogleSchema(db);
     const columns = await db.prepare("PRAGMA table_info(slots)").all();
     for(const [name,type] of [['duration_minutes','INTEGER'],['created_at','INTEGER'],['source','TEXT']]){
       if(!columns.results.some(c=>c.name===name)){
@@ -109,7 +156,7 @@ async function ensureScheduleSchema(db) {
 // start times therefore cannot race past a separate JavaScript availability check.
 const SQL_MINUTES = "(CAST(substr(time,1,2) AS INTEGER)*60+CAST(substr(time,4,2) AS INTEGER))";
 const SQL_DURATION = "COALESCE(duration_minutes,CASE WHEN kind='booked' OR time IN ('10:00','11:30','13:00','14:30','16:00','17:30') THEN 90 ELSE 60 END)";
-const CONFLICT_SQL = `SELECT 1 FROM slots WHERE date=? AND ${SQL_MINUTES}<? AND ${SQL_MINUTES}+${SQL_DURATION}>?`;
+const CONFLICT_SQL = `SELECT 1 FROM (SELECT date,time,kind,duration_minutes FROM slots UNION ALL SELECT date,time,'google',duration_minutes FROM dany_google_busy) WHERE date=? AND ${SQL_MINUTES}<? AND ${SQL_MINUTES}+${SQL_DURATION}>?`;
 async function insertBooking(env,date,time,booking) {
   const result=await env.DB.prepare(`INSERT INTO slots(date,time,kind,id,name,phone,email,service,duration_minutes,created_at,source) SELECT ?,?,'booked',?,?,?,?,?,?,?,? WHERE NOT EXISTS (${CONFLICT_SQL})`)
     .bind(date,time,booking.id,booking.name,booking.phone||"",booking.email||"",booking.service||"",booking.duration||90,Date.now(),booking.source||"website",date,minutes(time)+(booking.duration||90),minutes(time)).run();
@@ -340,6 +387,120 @@ async function analyticsReport(url,env){
  return json({analyticsVersion:1,from,to,timeZone:'Europe/Sofia',pageviews:events.pageview||0,events,pages:groups('page'),countries:groups('country'),cities:groups('city'),sources:groups('referrer'),days:groups('day'),hours:groups('hour'),uniqueVisitors:null,demographicsAvailable:false});
 }
 
+// Bundled into worker.js for direct Cloudflare dashboard deployment.
+// Tokens are used only for the current request; never stored in D1 or logged.
+const GOOGLE_CALENDAR_VERSION = 1;
+async function ensureGoogleSchema(db) {
+  await db.prepare('CREATE TABLE IF NOT EXISTS dany_google_busy (event_id TEXT NOT NULL,date TEXT NOT NULL,time TEXT NOT NULL,duration_minutes INTEGER NOT NULL,title TEXT NOT NULL,PRIMARY KEY(event_id,date))').run();
+  await db.prepare('CREATE INDEX IF NOT EXISTS dany_google_busy_date ON dany_google_busy(date)').run();
+  await db.prepare('CREATE TABLE IF NOT EXISTS dany_google_state (id INTEGER PRIMARY KEY CHECK(id=1),generation INTEGER NOT NULL DEFAULT 0,calendar_id TEXT,calendar_name TEXT,last_sync INTEGER,range_from TEXT,range_to TEXT)').run();
+  await db.prepare('INSERT OR IGNORE INTO dany_google_state(id,generation) VALUES(1,0)').run();
+}
+function googleFailure(message,status=400) {return Object.assign(new Error(message),{googleStatus:status});}
+async function googleGet(path,accessToken) {
+  let response;
+  try {response=await fetch('https://www.googleapis.com/calendar/v3/'+path,{headers:{Authorization:'Bearer '+accessToken},signal:AbortSignal.timeout(20000)});}
+  catch {throw googleFailure('Няма връзка с Google Calendar. Старите внесени часове са запазени.',502);}
+  if(!response.ok) {
+    if(response.status===401)throw googleFailure('Разрешението за Google е изтекло. Натиснете „Свържи Google календар“ отново.',400);
+    if(response.status===403)throw googleFailure('Google отказа достъп. Разрешете четене на календара и проверете дали Google Calendar API е включен.',403);
+    throw googleFailure('Google Calendar не отговори успешно. Предишните данни са запазени. Опитайте отново.',502);
+  }
+  const data=await response.json();
+  if(!data||typeof data!=='object')throw googleFailure('Невалиден отговор от Google Calendar.',502);
+  return data;
+}
+async function googleCalendars(accessToken) {
+  const items=[];let page='';const seen=new Set();
+  do {
+    const data=await googleGet('users/me/calendarList?maxResults=250'+(page?'&pageToken='+encodeURIComponent(page):''),accessToken);
+    if(!Array.isArray(data.items))throw googleFailure('Google не върна списък с календари.',502);
+    for(const c of data.items)if(!c.deleted&&['owner','writer','reader'].includes(c.accessRole))items.push({id:c.id,name:safe(c.summaryOverride||c.summary||c.id,250),primary:!!c.primary});
+    page=data.nextPageToken||'';if(page&&seen.has(page))throw googleFailure('Непълен списък от Google. Опитайте отново.',502);seen.add(page);
+    if(seen.size>20)throw googleFailure('Твърде много календари. Ограничете списъка в Google Calendar.');
+  }while(page);
+  return items;
+}
+const googleDate = date => new Intl.DateTimeFormat('en-CA',{timeZone:'Europe/Sofia',year:'numeric',month:'2-digit',day:'2-digit'}).format(date);
+const googleMinute = date => {const p=new Intl.DateTimeFormat('en-GB',{timeZone:'Europe/Sofia',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).formatToParts(date);return Number(p.find(x=>x.type==='hour').value)*60+Number(p.find(x=>x.type==='minute').value)};
+const googleNextDay = day => new Date(Date.parse(day+'T12:00:00Z')+86400000).toISOString().slice(0,10);
+function googleSegments(events,from,to) {
+  const out=[],ids=new Set();
+  for(const event of events) {
+    if(event.status==='cancelled'||event.transparency==='transparent'||event.attendees?.some(a=>a.self&&a.responseStatus==='declined'))continue;
+    if(!event.id||ids.has(event.id))continue;ids.add(event.id);
+    const title=safe(event.summary||'Заето — Google Calendar',250);
+    if(event.start?.date&&event.end?.date) {
+      if(!validDate(event.start.date)||!validDate(event.end.date)||event.end.date<=event.start.date)throw googleFailure('Google върна невалидно целодневно събитие.',502);
+      for(let day=event.start.date<from?from:event.start.date;day<event.end.date&&day<=to;day=googleNextDay(day))out.push({event_id:event.id,date:day,time:'00:00',duration_minutes:1440,title});
+    }else {
+      const a=event.start?.dateTime,b=event.end?.dateTime;
+      // RFC3339 timestamps must include an offset. Never interpret in server-local time.
+      if(!a||!b||!/(Z|[+-]\d\d:\d\d)$/.test(a)||!/(Z|[+-]\d\d:\d\d)$/.test(b)||!Number.isFinite(Date.parse(a))||!Number.isFinite(Date.parse(b))||Date.parse(b)<=Date.parse(a))throw googleFailure('Google върна събитие с невалиден час.',502);
+      const start=new Date(a),end=new Date(b),first=googleDate(start),last=googleDate(end);
+      for(let day=first<from?from:first;day<=last&&day<=to;day=googleNextDay(day)) {
+        let begin=day===first?googleMinute(start):0;
+        let finish=day===last?googleMinute(end)+(end.getUTCSeconds()||end.getUTCMilliseconds()?1:0):1440;
+        // During the autumn repeated hour, reserve the entire ambiguous hour.
+        if(first===last&&day===first&&(end-start)/60000>finish-begin+1){const low=Math.min(begin,finish),high=Math.max(begin,finish);begin=Math.floor(low/60)*60;finish=Math.min(1440,Math.ceil((high+1)/60)*60);}
+        if(finish>begin)out.push({event_id:event.id,date:day,time:String(Math.floor(begin/60)).padStart(2,'0')+':'+String(begin%60).padStart(2,'0'),duration_minutes:finish-begin,title});
+      }
+    }
+    if(out.length>10000)throw googleFailure('Календарът е твърде голям за еднократен импорт. Изберете отделен работен календар.');
+  }
+  return out;
+}
+async function googleBusyRows(db,from,to,admin=false) {
+  const rows=await db.prepare('SELECT date,time,duration_minutes'+(admin?',event_id,title':'')+' FROM dany_google_busy WHERE date BETWEEN ? AND ? ORDER BY date,time').bind(from,to).all();
+  return rows.results.map(row=>({date:row.date,time:row.time,duration_minutes:row.duration_minutes,kind:'google',...(admin?{id:'google:'+row.event_id+':'+row.date,name:row.title,service:'Google Calendar',source:'google'}:{})}));
+}
+async function googleRoutes(request,env,path,method) {
+  const state=()=>env.DB.prepare('SELECT calendar_id,calendar_name,last_sync,range_from,range_to,generation FROM dany_google_state WHERE id=1').first();
+  if(method==='GET'&&path==='/api/admin/google/status')return json({version:GOOGLE_CALENDAR_VERSION,clientId:env.GOOGLE_CALENDAR_CLIENT_ID||'',...(await state())});
+  if(method!=='POST')return err('Непозната операция',404);
+  let body;try{body=await request.json();}catch{return err('Невалидна заявка');}
+  if(path==='/api/admin/google/disconnect') {
+    await env.DB.batch([env.DB.prepare('DELETE FROM dany_google_busy'),env.DB.prepare('UPDATE dany_google_state SET generation=generation+1,calendar_id=NULL,calendar_name=NULL,last_sync=NULL,range_from=NULL,range_to=NULL WHERE id=1')]);
+    return json({ok:true});
+  }
+  const accessToken=body.accessToken;
+  if(typeof accessToken!=='string'||accessToken.length<10||accessToken.length>4096||/[\s\r\n]/.test(accessToken))return err('Първо свържете Google календар.');
+  try {
+    const prior=await state(),calendars=await googleCalendars(accessToken);
+    if(path==='/api/admin/google/calendars')return json({items:calendars});
+    if(path!=='/api/admin/google/sync')return err('Непозната операция',404);
+    const calendar=calendars.find(c=>c.id===body.calendarId);
+    if(!calendar)return err('Изберете календар от свързания Google акаунт.');
+    const from=localDate(),to=new Date(Date.parse(from+'T12:00:00Z')+370*86400000).toISOString().slice(0,10);
+    const events=[],seen=new Set();let page='';
+    do {
+      // Expand recurring events; only busy, non-cancelled instances become blocks.
+      const params=new URLSearchParams({timeMin:from+'T00:00:00+02:00',timeMax:googleNextDay(to)+'T00:00:00+02:00',singleEvents:'true',showDeleted:'false',maxResults:'2500',timeZone:'Europe/Sofia'});
+      // A wider UTC range avoids dropping events near Sofia DST boundaries; split/filter below.
+      params.set('timeMin',new Date(Date.parse(from+'T00:00:00Z')-4*3600000).toISOString());
+      params.set('timeMax',googleNextDay(to)+'T01:00:00Z');
+      if(page)params.set('pageToken',page);
+      const data=await googleGet('calendars/'+encodeURIComponent(calendar.id)+'/events?'+params,accessToken);
+      if(!Array.isArray(data.items))throw googleFailure('Непълен отговор от Google. Старите данни са запазени.',502);
+      events.push(...data.items);if(events.length>10000)throw googleFailure('Календарът съдържа над 10 000 събития. Изберете отделен работен календар.');
+      page=data.nextPageToken||'';if(page&&seen.has(page))throw googleFailure('Непълен отговор от Google. Опитайте отново.',502);seen.add(page);
+    }while(page);
+    const rows=googleSegments(events,from,to),generation=prior.generation;
+    // One transaction replaces ONLY imported blocks after every Google page succeeded.
+    // Generation checks prevent concurrent sync/disconnect from publishing stale data.
+    const result=await env.DB.batch([
+      env.DB.prepare('DELETE FROM dany_google_busy WHERE (SELECT generation FROM dany_google_state WHERE id=1)=?').bind(generation),
+      env.DB.prepare("INSERT INTO dany_google_busy(event_id,date,time,duration_minutes,title) SELECT json_extract(value,'$.event_id'),json_extract(value,'$.date'),json_extract(value,'$.time'),json_extract(value,'$.duration_minutes'),json_extract(value,'$.title') FROM json_each(?) WHERE (SELECT generation FROM dany_google_state WHERE id=1)=?").bind(JSON.stringify(rows),generation),
+      env.DB.prepare('UPDATE dany_google_state SET generation=generation+1,calendar_id=?,calendar_name=?,last_sync=?,range_from=?,range_to=? WHERE id=1 AND generation=?').bind(calendar.id,calendar.name,Date.now(),from,to,generation)
+    ]);
+    if(result[2].meta.changes!==1)return err('Друга синхронизация приключи преди тази. Натиснете отново „Синхронизирай“.',409);
+    const existing=await env.DB.prepare("SELECT date,time,kind,duration_minutes FROM slots WHERE kind='booked' AND date BETWEEN ? AND ?").bind(from,to).all();
+    const conflicts=existing.results.filter(b=>rows.some(g=>g.date===b.date&&overlaps(b.time,g,durationOf(b)))).length;
+    return json({ok:true,segments:rows.length,events:new Set(rows.map(r=>r.event_id)).size,conflicts,calendarName:calendar.name,from,to,last_sync:Date.now()});
+  }catch(e){if(e.googleStatus)return err(e.message,e.googleStatus);return err('Синхронизацията не завърши. Опитайте отново.',502);}
+}
+
+
 async function handle(request, env) {
   const url = new URL(request.url), path = url.pathname, method = request.method, ip = request.headers.get("CF-Connecting-IP") || "unknown";
   if (!env.DB) return err("\u041B\u0438\u043F\u0441\u0432\u0430 D1 \u0431\u0430\u0437\u0430 \u0434\u0430\u043D\u043D\u0438", 503);
@@ -350,7 +511,8 @@ async function handle(request, env) {
     const from = url.searchParams.get("from"), to = url.searchParams.get("to");
     if (!validDate(from) || !validDate(to) || from > to || Date.parse(to) - Date.parse(from) > 35 * 864e5) return err("\u041D\u0435\u0432\u0430\u043B\u0438\u0434\u0435\u043D \u043F\u0435\u0440\u0438\u043E\u0434");
     const rows = await env.DB.prepare("SELECT date,time,kind,duration_minutes FROM slots WHERE date BETWEEN ? AND ?").bind(from, to).all();
-    return json({ ...scheduleInfo, occupied: expandSlots(rows.results), availability:publicAvailability(rows.results,from,to) });
+    const combined=[...rows.results,...await googleBusyRows(env.DB,from,to)];
+    return json({ ...scheduleInfo, occupied: expandSlots(combined), availability:publicAvailability(combined,from,to) });
   }
   if (method === "POST" && path === "/api/book") {
     const b = await request.json();
@@ -390,14 +552,20 @@ async function handle(request, env) {
       attachments.push({ filename: photo.name.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 100) || "photo.jpg", content: btoa(binary) });
     }
     if (!env.RESEND_API_KEY || !env.MAIL_FROM) return err("\u0418\u0437\u043F\u0440\u0430\u0449\u0430\u043D\u0435\u0442\u043E \u043D\u0430 \u0438\u043C\u0435\u0439\u043B\u0438 \u043E\u0449\u0435 \u043D\u0435 \u0435 \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043D\u043E. \u041E\u043F\u0438\u0442\u0430\u0439\u0442\u0435 \u043F\u043E-\u043A\u044A\u0441\u043D\u043E.", 503);
+    const delivery={};
     const sent = await sendMail(env, "\u0417\u0430\u044F\u0432\u043A\u0430 \u0437\u0430 \u0434\u043E\u043C\u0430\u0448\u043D\u043E \u043F\u043E\u0441\u0435\u0449\u0435\u043D\u0438\u0435 Dany Style", `\u0418\u043C\u0435: ${name}
 \u0422\u0435\u043B\u0435\u0444\u043E\u043D: ${phone}
 \u0418\u043C\u0435\u0439\u043B: ${email}
 \u0410\u0434\u0440\u0435\u0441: ${address}
 \u041F\u0440\u0435\u0434\u043F\u043E\u0447\u0438\u0442\u0430\u043D\u0430 \u0434\u0430\u0442\u0430: ${date}
 \u041E\u043F\u0438\u0441\u0430\u043D\u0438\u0435: ${details}
-\u0421\u043D\u0438\u043C\u043A\u0438: ${attachments.length}`, email, attachments);
-    if (!sent) return err("\u041D\u0435\u0443\u0441\u043F\u0435\u0448\u043D\u043E \u0438\u0437\u043F\u0440\u0430\u0449\u0430\u043D\u0435. \u041E\u043F\u0438\u0442\u0430\u0439\u0442\u0435 \u043E\u0442\u043D\u043E\u0432\u043E.", 503);
+\u0421\u043D\u0438\u043C\u043A\u0438: ${attachments.length}`, email, attachments, null, delivery);
+    if (!sent) {
+      const failure=delivery.failures.find(x=>x.role!=="client")||delivery.failures[0];
+      let message=homeMailError(delivery);
+      if(delivery.adminAccepted>0)message="Част от известията са приети за изпращане, но не всички са потвърдени. Преди да повторите заявката, свържете се на 0897 001 475. "+message;
+      return json({error:message,code:failure?.code||"provider_rejected",partial:delivery.adminAccepted>0},503);
+    }
     // Same request data within a day shares a key: retries cannot spend SMS twice.
     const digest=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(JSON.stringify([name,smsPhone(phone)||phone,email,address,date,details,new Date().toISOString().slice(0,10)])));
     const id="request-"+Array.from(new Uint8Array(digest),x=>x.toString(16).padStart(2,"0")).join("");
@@ -424,12 +592,14 @@ async function handle(request, env) {
     if(method==="GET"&&path==="/api/admin/visit-details")return visitDetails(url,env);
     if(method==="GET"&&path==="/api/admin/analytics")return analyticsReport(url,env);
     await ensureScheduleSchema(env.DB);
+    if(path.startsWith("/api/admin/google/"))return googleRoutes(request,env,path,method);
     if(method==="GET"&&path==="/api/admin/sms-status")return json(await smsOverview(env));
     if (method === "GET" && path === "/api/admin/calendar") {
       const from = url.searchParams.get("from"), to = url.searchParams.get("to");
       if (!validDate(from) || !validDate(to) || from > to || Date.parse(to) - Date.parse(from) > 35 * 864e5) return err("\u041D\u0435\u0432\u0430\u043B\u0438\u0434\u0435\u043D \u043F\u0435\u0440\u0438\u043E\u0434");
       const rows = await env.DB.prepare("SELECT date,time,kind,id,name,phone,email,service,duration_minutes,created_at,source FROM slots WHERE date BETWEEN ? AND ? ORDER BY date,time").bind(from, to).all();
-      return json({ ...scheduleInfo, items: rows.results.map(row=>({...row,duration_minutes:durationOf(row)})), occupied:expandSlots(rows.results) });
+      const combined=[...rows.results,...await googleBusyRows(env.DB,from,to,true)].sort((a,b)=>(a.date+a.time).localeCompare(b.date+b.time));
+      return json({ ...scheduleInfo, googleCalendarVersion:1,items: combined.map(row=>({...row,duration_minutes:durationOf(row)})), occupied:expandSlots(combined) });
     }
     if (method === "POST") {
       const b = await request.json(), date = safe(b.date, 10), time = safe(b.time, 5);
