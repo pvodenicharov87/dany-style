@@ -28,7 +28,7 @@ const provider=(status=200,code='1004')=>async(url,options)=>{assert.equal(url,'
 try{
  globalThis.fetch=provider();let e=configured(),r=await notifySms(e,'booked',booking);assert.equal(r.client,'accepted');assert.equal(r.admin,'accepted');assert.equal(calls.length,2);assert.equal(calls[0].phone,'359888123456');assert.equal(calls[1].phone,'359897001475');assert(calls[0].message.includes('запазен'));assert(calls[1].message.includes('0888123456'));
  r=await notifySms(e,'booked',booking);assert.equal(calls.length,2);assert.equal(r.client,'accepted');
- r=await notifySms(e,'cancelled',booking);assert.equal(calls.length,3);assert(calls[2].message.includes('отменен'));assert.equal(r.admin,'not_required');
+ r=await notifySms(e,'cancelled',booking);assert.equal(calls.length,3);assert(calls[2].message.includes('Отменен час за'));assert.equal(r.admin,'not_required');
  for(const event of ['booked','cancelled'])for(const role of ['client','admin'])assert(smsMessage(event,booking,role).length<=67);
  assert.equal(smsPhone('+359 (0) 888-123-456'),'359888123456');assert.equal(smsPhone('00359888123456'),'359888123456');assert.equal(smsPhone('+32471387908'),'32471387908');assert.equal(smsPhone('02 1234567'),null);assert.equal(smsPhone('n/a'),null);
  calls=[];e=configured();r=await notifySms(e,'booked',{...booking,phone:'+32471387908'});assert.equal(r.client,'accepted');assert.equal(r.admin,'accepted');assert.equal(calls.length,2);
@@ -58,3 +58,7 @@ try{
  console.log('PASS: home request client/admin SMS, BE mobile, retry deduplication, validation and email failure; no confirmed appointment wording or private details.');
  console.log('PASS: Mobica HTTPS/auth schema, one-part Bulgarian templates, both recipients, phone normalization, BG/BE routing, exact100-attempt atomic cap, concurrent deduplication, no auto-retries, failed/unknown states, disabled defaults, real booking/admin/cancel hooks and private quota status. No live SMS sent.');
 }finally{globalThis.fetch=originalFetch}
+
+const cancellationSMS=smsMessage('cancelled',{...booking,date:'2026-12-15',time:'12:00',reason:'Не трябва да се добавя в SMS'},'client');
+assert.equal(cancellationSMS,'Dany Style: Отменен час за 15.12.2026 12:00.\nМолим за извинение.');assert.equal(cancellationSMS.length,64);assert(!cancellationSMS.includes('Причина'));
+console.log('PASS: approved cancellation SMS is exactly64 characters, full date/time and apology, no reason or link, one-part cap retained.');
